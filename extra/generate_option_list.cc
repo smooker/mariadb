@@ -83,7 +83,10 @@ std::string call_mariadbd(const char *mariadbd_path, const char *plugin_dir, con
     command << "\"";
   }
   command << " --verbose"
-             " --help";
+             " --help"
+             " --datadir=";
+  command << plugin_dir << "";
+
 #ifdef _WIN32
   command << "\"";
 #endif
