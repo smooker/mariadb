@@ -608,6 +608,8 @@ sp_head::sp_head(MEM_ROOT *mem_root_arg, sp_package *parent,
                         sizeof(sp_instr *), 16, 8, MYF(0));
   my_hash_init(key_memory_sp_head_main_root, &m_sptabs,
                table_alias_charset, 0, 0, 0, sp_table_key, 0, 0);
+  init_sql_alloc(key_memory_sp_head_main_root, &m_mem_roots_list_root,
+                 256, 0, MYF(0));
 
   m_sql_path= sql_path;
 
@@ -946,6 +948,7 @@ void sp_head::deallocate_sp_instrs_mem_roots()
     free_root(sp_instr_mem_root, MYF(0));
   }
   m_mem_roots_to_release.empty();
+  free_root(&m_mem_roots_list_root, MYF(0));
 }
 
 
@@ -964,7 +967,11 @@ bool sp_head::register_instr_mem_root_for_deallocation(MEM_ROOT *mem_root)
   if (unlikely(mem_root == nullptr))
     return false;
 
-  return m_mem_roots_to_release.push_back(mem_root);
+  /*
+    Called from ~sp_lex_instr(), also where current_thd is NULL (SIGHUP,
+    shutdown): the list node must not come from thd_alloc().
+  */
+  return m_mem_roots_to_release.push_back(mem_root, &m_mem_roots_list_root);
 }
 
 

@@ -339,6 +339,13 @@ private:
     SP instructions.
   */
   List<MEM_ROOT> m_mem_roots_to_release;
+  /**
+    The nodes of m_mem_roots_to_release. Not current_thd's mem_root: an
+    sp_head can be destroyed on a thread without a THD (the table cache
+    purged by SIGHUP's reload_acl_and_cache(NULL, REFRESH_TABLES, ...)
+    destroys the triggers of every cached table).
+  */
+  MEM_ROOT m_mem_roots_list_root;
 
 public:
   /*
