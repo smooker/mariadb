@@ -12396,3 +12396,5 @@ ER_SERVER_PUSH_PAYLOAD_TOO_LONG
         eng "NOTIFY payload is longer than %u bytes"
 ER_SERVER_PUSH_NO_TABLE
         eng "Cannot LISTEN on %sQ.%sQ: no such table"
+ER_SERVER_PUSH_BAD_CHANNEL
+        eng "Bad channel name %sQ: a free channel has no dot, a table channel is db.table"

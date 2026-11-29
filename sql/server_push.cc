@@ -150,6 +150,18 @@ bool server_push_listen_cmd(THD *thd, LEX *lex)
     DBUG_RETURN(true);
   }
 
+  /*
+    A dot belongs only between the db and the table of a table channel: a free channel with a dot would get the
+    key of a table channel without its SELECT check, and a dot inside a part would alias two tables (review C1).
+  */
+  if (memchr(lex->server_push_channel.str, '.', lex->server_push_channel.length) ||
+      (lex->server_push_db.length && memchr(lex->server_push_db.str, '.', lex->server_push_db.length)))
+  {
+    my_error(ER_SERVER_PUSH_BAD_CHANNEL, MYF(0), lex->server_push_db.length ? lex->server_push_db.str :
+             lex->server_push_channel.str);
+    DBUG_RETURN(true);
+  }
+
   StringBuffer<NAME_LEN * 2 + 2> key;
   if (lex->server_push_db.length)
   {
