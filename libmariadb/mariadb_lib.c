@@ -154,6 +154,7 @@ static void mysql_close_memory(MYSQL *mysql);
 void read_user_name(char *name);
 my_bool STDCALL mariadb_reconnect(MYSQL *mysql);
 static int cli_report_progress(MYSQL *mysql, uchar *packet, uint length);
+static int cli_handle_push(MYSQL *mysql, uchar *packet, size_t length);
 
 extern int mysql_client_plugin_init();
 extern void mysql_client_plugin_deinit();
@@ -250,6 +251,17 @@ restart:
       pos+=2;
       len-=2;
 
+      /* server push (SCteam): a push packet met while reading an answer */
+      if (last_errno == 65534 &&
+          (mysql->extension->mariadb_client_flag & (MARIADB_CLIENT_SERVER_PUSH >> 32)))
+      {
+        if (cli_handle_push(mysql, (uchar *)pos, (size_t) (len-1)))
+        {
+          my_set_error(mysql, CR_MALFORMED_PACKET, SQLSTATE_UNKNOWN, 0);
+          return (packet_error);
+        }
+        goto restart;
+      }
       if (last_errno== 65535 &&
           ((mariadb_connection(mysql) && (mysql->server_capabilities & CLIENT_PROGRESS)) ||
            (!(mysql->extension->mariadb_server_capabilities & MARIADB_CLIENT_PROGRESS << 32))))
@@ -3908,6 +3920,12 @@ mysql_optionsv(MYSQL *mysql,enum mysql_option option, ...)
   case MARIADB_OPT_BULK_UNIT_RESULTS:
     OPT_SET_EXTENDED_VALUE_INT(&mysql->options, bulk_unit_results, *(my_bool *)arg1);
     break;
+  case MARIADB_OPT_SERVER_PUSH:                 /* server push (SCteam) */
+    OPT_SET_EXTENDED_VALUE_INT(&mysql->options, server_push, *(my_bool *)arg1);
+    break;
+  case MARIADB_OPT_PUSH_CALLBACK:
+    OPT_SET_EXTENDED_VALUE(&mysql->options, push_callback, arg1);
+    break;
   case MARIADB_OPT_TLS_VERIFICATION_CALLBACK:
     if (!arg1)
     {
@@ -4146,6 +4164,12 @@ mysql_get_optionv(MYSQL *mysql, enum mysql_option option, void *arg, ...)
     break;
   case MARIADB_OPT_BULK_UNIT_RESULTS:
     *((my_bool *)arg)= mysql->options.extension ? mysql->options.extension->bulk_unit_results : 0;
+    break;
+  case MARIADB_OPT_SERVER_PUSH:                 /* server push (SCteam) */
+    *((my_bool *)arg)= mysql->options.extension ? mysql->options.extension->server_push : 0;
+    break;
+  case MARIADB_OPT_PUSH_CALLBACK:
+    *((void **)arg)= mysql->options.extension ? mysql->options.extension->push_callback : NULL;
     break;
   default:
     va_end(ap);
@@ -4947,6 +4971,91 @@ int STDCALL mysql_reset_connection(MYSQL *mysql)
   mysql->insert_id= 0;
   return 0;
 }
+
+/*
+  server push (SCteam, mariadb-notify)
+
+  A push packet: 0xFF, code 0xFFFE, kind (1 byte), notifier thread id (length-encoded integer),
+  channel, payload (length-encoded strings). packet points past the code; length is what follows it.
+*/
+static int cli_handle_push(MYSQL *mysql, uchar *packet, size_t length)
+{
+  uchar *p= packet, *end= packet + length;
+  unsigned int kind;
+  unsigned long long notifier;
+  unsigned long channel_len, payload_len;
+  const char *channel, *payload;
+
+  if (length < 4)
+    return 1;
+  kind= *p++;
+  notifier= net_field_length_ll(&p);
+  if (p >= end)
+    return 1;
+  channel_len= net_field_length(&p);
+  if (channel_len == NULL_LENGTH || p + channel_len > end)
+    return 1;
+  channel= (const char *) p;
+  p+= channel_len;
+  if (p >= end)
+    return 1;
+  payload_len= net_field_length(&p);
+  if (payload_len == NULL_LENGTH || p + payload_len > end)
+    return 1;
+  payload= (const char *) p;
+
+  if (mysql->options.extension && mysql->options.extension->push_callback)
+    ((mariadb_push_callback) mysql->options.extension->push_callback)(mysql, kind, (unsigned long) notifier,
+                                                                     channel, channel_len, payload, payload_len);
+  return 0;
+}
+
+/* Something of the connection is already received: in the read-ahead cache, the compressed buffer, or the socket. */
+static my_bool push_input_waiting(MYSQL *mysql)
+{
+  NET *net= &mysql->net;
+  MARIADB_PVIO *pvio= net->pvio;
+  struct pollfd pfd;
+
+  if (net->compress && net->remain_in_buf)
+    return 1;
+  if (pvio->cache && pvio->cache + pvio->cache_size > pvio->cache_pos)
+    return 1;
+  pfd.fd= (int) mysql_get_socket(mysql);
+  pfd.events= POLLIN;
+  pfd.revents= 0;
+  return poll(&pfd, 1, 0) > 0;
+}
+
+int STDCALL mariadb_push_read(MYSQL *mysql)
+{
+  int count= 0;
+
+  if (!mysql || !mysql->net.pvio)
+    return -1;
+  if (!(mysql->extension->mariadb_client_flag & (MARIADB_CLIENT_SERVER_PUSH >> 32)))
+    return 0;
+  while (push_input_waiting(mysql))
+  {
+    ulong len= ma_net_read(&mysql->net);
+    uchar *p= mysql->net.read_pos;
+    if (len == packet_error || len == 0)
+    {
+      end_server(mysql);
+      my_set_error(mysql, CR_SERVER_LOST, SQLSTATE_UNKNOWN, 0);
+      return -1;
+    }
+    if (len < 3 || p[0] != 255 || uint2korr(p + 1) != 65534 || cli_handle_push(mysql, p + 3, len - 3))
+    {
+      /* anything else while idle breaks the protocol: the server sends only push packets then */
+      my_set_error(mysql, CR_MALFORMED_PACKET, SQLSTATE_UNKNOWN, 0);
+      return -1;
+    }
+    count++;
+  }
+  return count;
+}
+
 
 #undef STDCALL
 /* API functions for usage in dynamic plugins */

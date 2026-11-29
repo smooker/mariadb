@@ -399,6 +399,8 @@ static int send_client_reply_packet(MCPVIO_EXT *mpvio,
       ulonglong client_extended_flag = CLIENT_DEFAULT_EXTENDED_FLAGS;
       if (mysql->options.extension && mysql->options.extension->bulk_unit_results)
         client_extended_flag|= MARIADB_CLIENT_BULK_UNIT_RESULTS;
+      if (mysql->options.extension && mysql->options.extension->server_push)   /* SCteam */
+        client_extended_flag|= MARIADB_CLIENT_SERVER_PUSH;
       mysql->extension->mariadb_client_flag=
           server_extended_cap & (long)(client_extended_flag >> 32);
       int4store(buff + 28, mysql->extension->mariadb_client_flag);

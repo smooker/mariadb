@@ -42,6 +42,9 @@ SET(MARIADB_LIB_3_3_5_SYMBOLS
  mariadb_rpl_extract_rows
  mariadb_rpl_error
  mariadb_rpl_errno)
+# server push (SCteam, mariadb-notify): a version node of its own
+SET(MARIADB_LIB_SCTEAM_PUSH_SYMBOLS
+ mariadb_push_read)
 IF(WITH_SSL)
   SET(MARIADB_LIB_SYMBOLS ${MARIADB_LIB_SYMBOLS} mariadb_deinitialize_ssl)
 ENDIF()
@@ -406,10 +409,14 @@ IF(NOT WIN32)
                    "libmariadb_3_3_5"
                    "${MARIADB_LIB_3_3_5_SYMBOLS}"
                    "")
+  CREATE_EXPORT_FILE(APPEND mariadbclient.def
+                   "libmariadb_3_scteam_push"
+                   "${MARIADB_LIB_SCTEAM_PUSH_SYMBOLS}"
+                   "")
 ELSE()
   CREATE_EXPORT_FILE(WRITE mariadbclient.def
                    "libmariadb_3"
-                   "${MARIADB_LIB_SYMBOLS};${MYSQL_LIB_SYMBOLS};${MARIADB_LIB_3_3_5_SYMBOLS}"
+                   "${MARIADB_LIB_SYMBOLS};${MYSQL_LIB_SYMBOLS};${MARIADB_LIB_3_3_5_SYMBOLS};${MARIADB_LIB_SCTEAM_PUSH_SYMBOLS}"
                    "")
 ENDIF()
 

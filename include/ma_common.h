@@ -74,6 +74,8 @@ struct st_mysql_options_extension {
   char *tls_version;
   my_bool read_only;
   my_bool bulk_unit_results;
+  my_bool server_push;                          /* server push (SCteam) */
+  void *push_callback;                          /* mariadb_push_callback */
   char *connection_handler;
   my_bool (*set_option)(MYSQL *mysql, const char *config_option, const char *config_value);
   MA_HASHTBL userdata;

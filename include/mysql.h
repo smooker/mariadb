@@ -261,7 +261,9 @@ extern const char *SQLSTATE_UNKNOWN;
     MARIADB_OPT_STATUS_CALLBACK,
     MARIADB_OPT_SERVER_PLUGINS,
     MARIADB_OPT_BULK_UNIT_RESULTS,
-    MARIADB_OPT_TLS_VERIFICATION_CALLBACK
+    MARIADB_OPT_TLS_VERIFICATION_CALLBACK,
+    MARIADB_OPT_SERVER_PUSH,              /* my_bool: ask for server push (SCteam) */
+    MARIADB_OPT_PUSH_CALLBACK             /* mariadb_push_callback: called for each push packet */
   };
 
   enum mariadb_value {
@@ -754,6 +756,17 @@ int             STDCALL mysql_read_query_result_cont(my_bool *ret,
 int             STDCALL mysql_reset_connection_start(int *ret, MYSQL *mysql);
 int             STDCALL mysql_reset_connection_cont(int *ret, MYSQL *mysql, int status);
 int STDCALL mysql_session_track_get_next(MYSQL *mysql, enum enum_session_state_type type, const char **data, size_t *length);
+/*
+  server push (SCteam, mariadb-notify). With MARIADB_OPT_SERVER_PUSH set before connecting, the server may send
+  push packets: while a command runs they are handed to the MARIADB_OPT_PUSH_CALLBACK callback on the way;
+  while the connection is idle, call mariadb_push_read() when its socket (mysql_get_socket) is readable, and
+  after each command. kind: 1 notify, 2 session overflow, 3 channel overflow.
+*/
+typedef void (*mariadb_push_callback)(MYSQL *mysql, unsigned int kind, unsigned long notifier_id,
+                                      const char *channel, size_t channel_len,
+                                      const char *payload, size_t payload_len);
+/* Non-blocking: handles every complete push packet already received; returns their number, 0, or -1 (error set). */
+int STDCALL mariadb_push_read(MYSQL *mysql);
 int STDCALL mysql_session_track_get_first(MYSQL *mysql, enum enum_session_state_type type, const char **data, size_t *length);
 int STDCALL mysql_stmt_prepare_start(int *ret, MYSQL_STMT *stmt,const char *query, unsigned long length);
 int STDCALL mysql_stmt_prepare_cont(int *ret, MYSQL_STMT *stmt, int status);
