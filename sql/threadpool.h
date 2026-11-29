@@ -95,6 +95,7 @@ struct TP_connection
   CONNECT*    connect;
   TP_STATE    state;
   TP_PRIORITY priority;
+  bool        push_event= false;  /* server push (SCteam): woken by its eventfd, not by its socket */
   TP_connection(CONNECT *c) :
     thd(0),
     connect(c),

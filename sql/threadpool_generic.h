@@ -20,6 +20,7 @@
 #include <mysqld.h>
 #include <threadpool.h>
 #include <violite.h>
+#include <atomic>
 
 #ifdef _WIN32
 #include <windows.h>
@@ -89,6 +90,9 @@ struct TP_connection_generic :public TP_connection
   ulonglong enqueue_time;
   TP_file_handle fd;
   bool bound_to_poll_descriptor;
+  /* server push (SCteam): the eventfd is in the group's poll set; busy = queued or running */
+  bool push_bound= false;
+  std::atomic<bool> busy{false};
   int waiting;
   bool fix_group;
 #ifdef _WIN32

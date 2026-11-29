@@ -16,6 +16,7 @@
 #if (defined HAVE_POOL_OF_THREADS) && !defined(EMBEDDED_LIBRARY)
 
 #include "threadpool_generic.h"
+#include "server_push.h"
 #include "mariadb.h"
 #include <violite.h>
 #include <sql_priv.h>
@@ -493,7 +494,12 @@ static void queue_put(thread_group_t *thread_group, native_event *ev, int cnt)
   ulonglong now= threadpool_exact_stats?microsecond_interval_timer():pool_timer.current_microtime;
   for(int i=0; i < cnt; i++)
   {
-    TP_connection_generic *c = (TP_connection_generic *)native_event_get_userdata(&ev[i]);
+    /* server push (SCteam): an eventfd event carries the connection pointer with its lowest bit set */
+    uintptr_t u= (uintptr_t) native_event_get_userdata(&ev[i]);
+    TP_connection_generic *c = (TP_connection_generic *) (u & ~(uintptr_t) 1);
+    if (c->busy.exchange(true))
+      continue;   /* queued or running already; start_io() re-arms both descriptors, a ready one fires again */
+    c->push_event= (u & 1) != 0;
     c->enqueue_time= now;
     thread_group->queues[c->priority].push_back(c);
   }
@@ -1480,6 +1486,14 @@ static int change_group(TP_connection_generic *c,
     io_poll_disassociate_fd(old_group->pollfd,c->fd);
     c->bound_to_poll_descriptor= false;
   }
+#ifndef _WIN32
+  if (c->push_bound)                    /* server push (SCteam) */
+  {
+    if (c->thd && server_push_eventfd(c->thd) >= 0)
+      io_poll_disassociate_fd(old_group->pollfd, server_push_eventfd(c->thd));
+    c->push_bound= false;
+  }
+#endif
   c->thread_group->connection_count--;
   mysql_mutex_unlock(&old_group->mutex);
 
@@ -1497,6 +1511,7 @@ static int change_group(TP_connection_generic *c,
 
 int TP_connection_generic::start_io()
 {
+  busy= false;                          /* server push (SCteam): idle from here on; see queue_put() */
   /*
     Usually, connection will stay in the same group for the entire
     connection's life. However, we do allow group_count to
@@ -1518,6 +1533,28 @@ int TP_connection_generic::start_io()
         return -1;
     }
   }
+
+#ifndef _WIN32
+  /* server push (SCteam): a listening session also waits on its eventfd, tagged by the lowest bit */
+  if (thd)
+  {
+    int pfd= server_push_eventfd(thd);
+    if (pfd >= 0)
+    {
+      void *tag= (void *) ((uintptr_t) this | 1);
+      int r;
+      if (push_bound)
+        r= io_poll_start_read(thread_group->pollfd, pfd, tag, OPTIONAL_IO_POLL_READ_PARAM);
+      else
+      {
+        push_bound= true;
+        r= io_poll_associate_fd(thread_group->pollfd, pfd, tag, OPTIONAL_IO_POLL_READ_PARAM);
+      }
+      if (r)
+        return -1;
+    }
+  }
+#endif
 
   /*
     Bind to poll descriptor if not yet done.

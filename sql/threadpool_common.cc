@@ -25,6 +25,7 @@
 #include <threadpool.h>
 #include <sql_class.h>
 #include <sql_parse.h>
+#include "server_push.h"
 
 #ifdef WITH_WSREP
 #include "wsrep_trans_observer.h"
@@ -245,6 +246,23 @@ void tp_callback(TP_connection *c)
       goto error;
     }
     c->connect= 0;
+  }
+  else if (c->push_event)
+  {
+    /*
+      server push (SCteam): woken by the eventfd. Write the queued pushes and wait again, without touching
+      the idle timeout: a push is not a command.
+    */
+    c->push_event= false;
+    thread_attach(thd);
+    server_push_drain(thd);
+    if (thd->killed >= KILL_CONNECTION || thd->net.error || !thd_is_connection_alive(thd))
+      goto error;
+    c->state= TP_STATE_IDLE;
+    thd->net.reading_or_writing= 1;        /* waiting to read again: what timeout_check() looks for */
+    if (c->start_io())
+      goto error;
+    return;
   }
   else
   {
