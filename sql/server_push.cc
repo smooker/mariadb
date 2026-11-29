@@ -168,18 +168,30 @@ bool server_push_listen_cmd(THD *thd, LEX *lex)
   StringBuffer<NAME_LEN * 2 + 2> key;
   if (lex->server_push_db.length)
   {
-    /* A table channel: SELECT on the base table or view first (no hint of existence without it), then it
-       must exist. Nothing is opened, so a session's temporary table of that name plays no part. */
+    /*
+      A table channel: SELECT on the base table or view first (no hint of existence without it), then it must
+      exist. Nothing is opened, so a session's temporary table of that name plays no part. Under
+      lower_case_table_names the names are lowered first, as the parser does for a table reference (review I4).
+    */
+    LEX_CSTRING db= lex->server_push_db, name= lex->server_push_channel;
+    char dbbuf[NAME_LEN * 4 + 1], namebuf[NAME_LEN * 4 + 1];
+    if (lower_case_table_names)
+    {
+      db.length= files_charset_info->casedn_z(db.str, db.length, dbbuf, sizeof(dbbuf));
+      db.str= dbbuf;
+      name.length= files_charset_info->casedn_z(name.str, name.length, namebuf, sizeof(namebuf));
+      name.str= namebuf;
+    }
     TABLE_LIST tl;
-    tl.init_one_table(&lex->server_push_db, &lex->server_push_channel, &lex->server_push_channel, TL_READ);
+    tl.init_one_table(&db, &name, &name, TL_READ);
     if (check_single_table_access(thd, SELECT_ACL, &tl, false))
       DBUG_RETURN(true);
-    if (!ha_table_exists(thd, &lex->server_push_db, &lex->server_push_channel))
+    if (!ha_table_exists(thd, &db, &name))
     {
-      my_error(ER_SERVER_PUSH_NO_TABLE, MYF(0), lex->server_push_db.str, lex->server_push_channel.str);
+      my_error(ER_SERVER_PUSH_NO_TABLE, MYF(0), db.str, name.str);
       DBUG_RETURN(true);
     }
-    table_channel_key(lex->server_push_db, lex->server_push_channel, &key);
+    table_channel_key(db, name, &key);
   }
   else
     key.copy(lex->server_push_channel.str, lex->server_push_channel.length, &my_charset_bin);
