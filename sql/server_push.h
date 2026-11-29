@@ -79,4 +79,14 @@ void server_push_rollback_to_savepoint(THD *thd, st_savepoint *sv);
 /** Write every queued message of this session as push packets; the session's own thread only. */
 void server_push_drain(THD *thd);
 
+/** The session's eventfd, signalled when its queue gets a message; -1 when it does not listen. */
+int server_push_eventfd(THD *thd);
+
+/**
+  Wait for the next command of a listening session: on its socket (and what vio already buffered) and on its
+  eventfd. Pushes arriving meanwhile are written and the wait goes on with the time that is left.
+  @return the seconds left of timeout_sec when the socket became readable, 0 when the time is up
+*/
+uint server_push_wait_command(THD *thd, uint timeout_sec);
+
 #endif /* SQL_SERVER_PUSH_INCLUDED */

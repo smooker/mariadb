@@ -1291,7 +1291,30 @@ dispatch_command_return do_command(THD *thd, bool blocking)
   */
   DEBUG_SYNC(thd, "before_do_command_net_read");
 
-  packet_length= my_net_read_packet(net, 1);
+  /*
+    server push (SCteam): a listening session waits on its socket and its eventfd; pushes arriving meanwhile
+    are written, and the read below gets only what is left of net_wait_timeout.
+  */
+  if (blocking && thd->server_push && !thd->skip_wait_timeout)
+  {
+    uint left= server_push_wait_command(thd, thd->get_net_wait_timeout());
+    net_new_transaction(net);
+    if (left)
+    {
+      my_net_set_read_timeout(net, left);
+      packet_length= my_net_read_packet(net, 1);
+    }
+    else
+    {
+      /* net_wait_timeout passed while waiting: what a timed-out read reports */
+      net->error= 2;
+      net->last_errno= ER_NET_READ_INTERRUPTED;
+      my_error(ER_NET_READ_INTERRUPTED, MYF(0));
+      packet_length= packet_error;
+    }
+  }
+  else
+    packet_length= my_net_read_packet(net, 1);
 
   if (unlikely(packet_length == packet_error))
   {

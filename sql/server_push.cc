@@ -8,8 +8,10 @@
 #include "sql_acl.h"
 #include "handler.h"
 #include "item_func.h"
+#include "violite.h"
 #include "server_push.h"
 
+#include <poll.h>
 #include <sys/eventfd.h>
 #include <unistd.h>
 #include <algorithm>
@@ -364,6 +366,51 @@ void server_push_drain(THD *thd)
     if (server_push_write(thd, m.kind, m.notifier, channel, payload))
       break;
   }
+}
+
+int server_push_eventfd(THD *thd)
+{
+  return thd->server_push ? thd->server_push->efd : -1;
+}
+
+uint server_push_wait_command(THD *thd, uint timeout_sec)
+{
+  Server_push_session *s= thd->server_push;
+  Vio *vio= thd->net.vio;
+  if (!s || !vio)
+    return timeout_sec;
+  const ulonglong deadline= my_interval_timer() + (ulonglong) timeout_sec * 1000000000ULL;
+  for (;;)
+  {
+    if (vio_pending(vio) > 0)                            // a command is buffered already
+      break;
+    ulonglong now= my_interval_timer();
+    if (now >= deadline)
+      return 0;
+    struct pollfd fds[2];
+    fds[0].fd= vio_fd(vio);  fds[0].events= POLLIN; fds[0].revents= 0;
+    fds[1].fd= s->efd;       fds[1].events= POLLIN; fds[1].revents= 0;
+    int ms= (int) MY_MIN((deadline - now) / 1000000ULL + 1, (ulonglong) INT_MAX);
+    int n= poll(fds, 2, ms);
+    if (n < 0)
+    {
+      if (errno == EINTR)
+        continue;
+      break;                                             // let the read report it
+    }
+    if (n == 0)
+      return 0;
+    if (fds[0].revents)                                  // a command, a close or an error
+      break;
+    if (fds[1].revents & POLLIN)
+    {
+      server_push_drain(thd);
+      if (thd->net.error)                                // the client is gone: the read will say so
+        break;
+    }
+  }
+  ulonglong now= my_interval_timer();
+  return now >= deadline ? 0 : (uint) ((deadline - now + 999999999ULL) / 1000000000ULL);
 }
 
 void server_push_session_end(THD *thd)
