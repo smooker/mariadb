@@ -1286,6 +1286,8 @@ void LEX::start(THD *thd_arg)
   reset_query_tables_list(FALSE);
   clause_that_disallows_subselect= NULL;
 
+  server_push_db= server_push_channel= null_clex_str;
+  server_push_all= false;
   /* reset bool variables */
   is_shutdown_wait_for_slaves= 0;
   selects_allow_procedure= 0;

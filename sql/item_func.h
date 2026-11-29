@@ -3512,6 +3512,30 @@ protected:
 };
 
 
+/* NOTIFY(channel, payload): server push, SCteam (server_push.cc) */
+class Item_func_notify final :public Item_func_lock
+{
+  String value_channel, value_payload;
+ public:
+  Item_func_notify(THD *thd, Item *a, Item *b) :Item_func_lock(thd, a, b) {}
+  longlong val_int() override final;
+  LEX_CSTRING func_name_cstring() const override final
+  {
+    static LEX_CSTRING name= {STRING_WITH_LEN("notify") };
+    return name;
+  }
+  bool fix_length_and_dec(THD *thd) override
+  {
+    max_length= 1;
+    set_maybe_null();
+    return FALSE;
+  }
+protected:
+  Item *shallow_copy(THD *thd) const override final
+  { return get_item_copy<Item_func_notify>(thd, this); }
+};
+
+
 class Item_func_release_all_locks final :public Item_func_lock
 {
 public:

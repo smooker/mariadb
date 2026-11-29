@@ -3569,6 +3569,8 @@ public:
     chapter 'Miscellaneous functions', for functions GET_LOCK, RELEASE_LOCK.
   */
   HASH ull_hash;
+  /* server push (SCteam): this session's subscriptions and queue; created at its first LISTEN */
+  class Server_push_session *server_push= nullptr;
   /* Hash of used sequences (for PREVIOUS value) */
   HASH sequences;
 #ifdef DBUG_ASSERT_EXISTS

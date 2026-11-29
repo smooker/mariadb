@@ -957,6 +957,8 @@ bool my_yyoverflow(short **a, YYSTYPE **b, size_t *yystacksize);
 %token  <kwd>  LESS_SYM
 %token  <kwd>  LEVEL_SYM
 %token  <kwd>  LIST_SYM
+%token  <kwd>  LISTEN_SYM                    /* server push, SCteam */
+%token  <kwd>  UNLISTEN_SYM                  /* server push, SCteam */
 %token  <kwd>  LOCAL_SYM                     /* SQL-2003-R */
 %token  <kwd>  LOCKED_SYM
 %token  <kwd>  LOCKS_SYM
@@ -1843,6 +1845,7 @@ rule:
 
 %type <NONE>
         directly_executable_statement
+        listen_stmt unlisten_stmt server_push_channel
         analyze_stmt_command backup backup_statements
         query verb_clause create create_routine change select select_into
         select_no_with_clause_no_parens select_no_with_clause_parens
@@ -2195,6 +2198,7 @@ verb_clause:
 	| keep_gcc_happy
         | keycache
         | kill
+        | listen_stmt
         | load
         | lock
         | optimize
@@ -2223,6 +2227,7 @@ verb_clause:
         | start
         | truncate
         | uninstall
+        | unlisten_stmt
         | unlock
         | update
         | use
@@ -15611,6 +15616,39 @@ kill_expr:
           }
         ;
 
+/* server push (SCteam): LISTEN channel, UNLISTEN channel | *; a channel is ident or ident.ident */
+listen_stmt:
+          LISTEN_SYM server_push_channel
+          {
+            Lex->sql_command= SQLCOM_LISTEN;
+          }
+        ;
+
+unlisten_stmt:
+          UNLISTEN_SYM server_push_channel
+          {
+            Lex->sql_command= SQLCOM_UNLISTEN;
+          }
+        | UNLISTEN_SYM '*'
+          {
+            Lex->sql_command= SQLCOM_UNLISTEN;
+            Lex->server_push_all= true;
+          }
+        ;
+
+server_push_channel:
+          ident
+          {
+            Lex->server_push_db= null_clex_str;
+            Lex->server_push_channel= $1;
+          }
+        | ident '.' ident
+          {
+            Lex->server_push_db= $1;
+            Lex->server_push_channel= $3;
+          }
+        ;
+
 shutdown:
         SHUTDOWN { Lex->sql_command= SQLCOM_SHUTDOWN; }
         shutdown_option {}
@@ -16729,12 +16767,14 @@ keyword_verb_clause:
         | COMMIT_SYM            /* Verb clause. Reserved in Oracle */
         | DO_SYM                /* Verb clause                     */
         | HANDLER_SYM           /* Verb clause                     */
+        | LISTEN_SYM            /* Verb clause (server push)       */
         | OPEN_SYM              /* Verb clause. Reserved in Oracle */
         | REPAIR                /* Verb clause                     */
         | ROLLBACK_SYM          /* Verb clause. Reserved in Oracle */
         | SAVEPOINT_SYM         /* Verb clause. Reserved in Oracle */
         | SHUTDOWN              /* Verb clause                     */
         | TRUNCATE_SYM          /* Verb clause. Reserved in Oracle */
+        | UNLISTEN_SYM          /* Verb clause (server push)       */
         ;
 
 keyword_set_special_case:

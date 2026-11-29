@@ -4,7 +4,45 @@
 
 #include "mariadb.h"
 #include "sql_class.h"
+#include "sql_parse.h"
+#include "sql_acl.h"
+#include "handler.h"
+#include "item_func.h"
 #include "server_push.h"
+
+#include <sys/eventfd.h>
+#include <unistd.h>
+#include <algorithm>
+#include <deque>
+#include <mutex>
+#include <string>
+#include <unordered_map>
+#include <vector>
+
+struct Server_push_message
+{
+  server_push_kind kind;
+  my_thread_id notifier;
+  std::string channel, payload;                  // utf8mb4
+};
+
+/* One listening session: its subscriptions (registry keys), its eventfd and its queue. */
+class Server_push_session
+{
+public:
+  THD *thd;
+  int efd;
+  std::mutex lock;                               // guards queue
+  std::vector<std::string> subs;                 // touched only by the session's own thread
+  std::deque<Server_push_message> queue;
+
+  explicit Server_push_session(THD *t) :thd(t), efd(eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC)) {}
+  ~Server_push_session() { if (efd >= 0) close(efd); }
+};
+
+/* The registry: channel key -> listening sessions. LOCK_server_push guards it. */
+static std::mutex LOCK_server_push;
+static std::unordered_map<std::string, std::vector<Server_push_session *>> server_push_registry;
 
 static const uchar server_push_header[2]= { (uchar) (SERVER_PUSH_PACKET_CODE & 0xFF),
                                             (uchar) (SERVER_PUSH_PACKET_CODE >> 8) };
@@ -48,4 +86,173 @@ bool server_push_write(THD *thd, server_push_kind kind, my_thread_id notifier,
   bool error= net_write_command(&thd->net, (uchar) 255, server_push_header, sizeof(server_push_header),
                                 (const uchar *) packet.ptr(), packet.length());
   DBUG_RETURN(error);
+}
+
+/* --- channel keys ----------------------------------------------------------------------------------------- */
+
+static void append_identifier(String *key, const char *s, size_t length)
+{
+  if (!lower_case_table_names)
+  {
+    key->append(s, length);
+    return;
+  }
+  char buf[NAME_LEN * 4 + 1];
+  size_t n= files_charset_info->casedn(s, length, buf, sizeof(buf));
+  key->append(buf, n);
+}
+
+static void table_channel_key(const LEX_CSTRING &db, const LEX_CSTRING &name, String *key)
+{
+  key->length(0);
+  append_identifier(key, db.str, db.length);
+  key->append('.');
+  append_identifier(key, name.str, name.length);
+}
+
+void server_push_channel_key(const char *channel, size_t length, String *key)
+{
+  const char *dot= (const char *) memchr(channel, '.', length);
+  if (!dot)
+  {
+    key->copy(channel, length, &my_charset_bin);
+    return;
+  }
+  LEX_CSTRING db= { channel, (size_t) (dot - channel) };
+  LEX_CSTRING name= { dot + 1, length - (size_t) (dot - channel) - 1 };
+  table_channel_key(db, name, key);
+}
+
+/* --- LISTEN / UNLISTEN ------------------------------------------------------------------------------------ */
+
+static void registry_remove(Server_push_session *s, const std::string &key)
+{
+  auto it= server_push_registry.find(key);
+  if (it == server_push_registry.end())
+    return;
+  auto &v= it->second;
+  v.erase(std::remove(v.begin(), v.end(), s), v.end());
+  if (v.empty())
+    server_push_registry.erase(it);
+}
+
+bool server_push_listen_cmd(THD *thd, LEX *lex)
+{
+  DBUG_ENTER("server_push_listen_cmd");
+  if (!(thd->client_capabilities & MARIADB_CLIENT_SERVER_PUSH))
+  {
+    my_error(ER_SERVER_PUSH_NOT_NEGOTIATED, MYF(0));
+    DBUG_RETURN(true);
+  }
+
+  StringBuffer<NAME_LEN * 2 + 2> key;
+  if (lex->server_push_db.length)
+  {
+    /* A table channel: SELECT on the base table or view first (no hint of existence without it), then it
+       must exist. Nothing is opened, so a session's temporary table of that name plays no part. */
+    TABLE_LIST tl;
+    tl.init_one_table(&lex->server_push_db, &lex->server_push_channel, &lex->server_push_channel, TL_READ);
+    if (check_single_table_access(thd, SELECT_ACL, &tl, false))
+      DBUG_RETURN(true);
+    if (!ha_table_exists(thd, &lex->server_push_db, &lex->server_push_channel))
+    {
+      my_error(ER_SERVER_PUSH_NO_TABLE, MYF(0), lex->server_push_db.str, lex->server_push_channel.str);
+      DBUG_RETURN(true);
+    }
+    table_channel_key(lex->server_push_db, lex->server_push_channel, &key);
+  }
+  else
+    key.copy(lex->server_push_channel.str, lex->server_push_channel.length, &my_charset_bin);
+
+  if (!thd->server_push)
+  {
+    thd->server_push= new (std::nothrow) Server_push_session(thd);
+    if (!thd->server_push || thd->server_push->efd < 0)
+    {
+      delete thd->server_push;
+      thd->server_push= nullptr;
+      my_error(ER_OUT_OF_RESOURCES, MYF(0));
+      DBUG_RETURN(true);
+    }
+  }
+  Server_push_session *s= thd->server_push;
+  std::string k(key.ptr(), key.length());
+  if (std::find(s->subs.begin(), s->subs.end(), k) != s->subs.end())
+    DBUG_RETURN(false);                          // listening already
+  {
+    std::lock_guard<std::mutex> g(LOCK_server_push);
+    server_push_registry[k].push_back(s);
+  }
+  s->subs.push_back(k);
+  DBUG_RETURN(false);
+}
+
+bool server_push_unlisten_cmd(THD *thd, LEX *lex)
+{
+  DBUG_ENTER("server_push_unlisten_cmd");
+  Server_push_session *s= thd->server_push;
+  if (!s)
+    DBUG_RETURN(false);
+  std::lock_guard<std::mutex> g(LOCK_server_push);
+  if (lex->server_push_all)
+  {
+    for (const std::string &k : s->subs)
+      registry_remove(s, k);
+    s->subs.clear();
+    DBUG_RETURN(false);
+  }
+  StringBuffer<NAME_LEN * 2 + 2> key;
+  if (lex->server_push_db.length)
+    table_channel_key(lex->server_push_db, lex->server_push_channel, &key);
+  else
+    key.copy(lex->server_push_channel.str, lex->server_push_channel.length, &my_charset_bin);
+  std::string k(key.ptr(), key.length());
+  registry_remove(s, k);
+  s->subs.erase(std::remove(s->subs.begin(), s->subs.end(), k), s->subs.end());
+  DBUG_RETURN(false);
+}
+
+void server_push_session_end(THD *thd)
+{
+  Server_push_session *s= thd->server_push;
+  if (!s)
+    return;
+  {
+    std::lock_guard<std::mutex> g(LOCK_server_push);
+    for (const std::string &k : s->subs)
+      registry_remove(s, k);
+  }
+  thd->server_push= nullptr;
+  delete s;
+}
+
+/* --- NOTIFY(channel, payload) ----------------------------------------------------------------------------- */
+
+longlong Item_func_notify::val_int()
+{
+  DBUG_ASSERT(fixed());
+  THD *thd= current_thd;
+  String *channel= args[0]->val_str(&value_channel);
+  String *payload= args[1]->val_str(&value_payload);
+  if ((null_value= (!channel || !payload)))
+    return 0;
+
+  /* The limit is on what the notifier would receive: its payload in its character_set_results. */
+  CHARSET_INFO *to= thd->variables.character_set_results;
+  size_t length= payload->length();
+  if (to && !my_charset_same(to, payload->charset()))
+  {
+    StringBuffer<SERVER_PUSH_MAX_PAYLOAD + 16> conv;
+    uint errors;
+    if (conv.copy(payload->ptr(), payload->length(), payload->charset(), to, &errors))
+      return 0;
+    length= conv.length();
+  }
+  if (length > SERVER_PUSH_MAX_PAYLOAD)
+  {
+    my_error(ER_SERVER_PUSH_PAYLOAD_TOO_LONG, MYF(0), (uint) SERVER_PUSH_MAX_PAYLOAD);
+    null_value= true;
+    return 0;
+  }
+  return 1;
 }

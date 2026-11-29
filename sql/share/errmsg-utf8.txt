@@ -12390,3 +12390,9 @@ ER_UNSUPPORTED_DATA_TYPE_ATTRIBUTE
         eng "Data type '%-.64s' doesn't support %s attribute."
 ER_CANT_CREATE_TMP_ALTER_TABLE
         eng "Can't create temporary table for ALTER TABLE %sQ.%sQ (errno: %iE)"
+ER_SERVER_PUSH_NOT_NEGOTIATED
+        eng "LISTEN needs a client that negotiated server push"
+ER_SERVER_PUSH_PAYLOAD_TOO_LONG
+        eng "NOTIFY payload is longer than %u bytes"
+ER_SERVER_PUSH_NO_TABLE
+        eng "Cannot LISTEN on %sQ.%sQ: no such table"

@@ -3411,6 +3411,9 @@ public:
   */
   bool autocommit;          // Often used, better as bool
   bool sp_lex_in_use;       // Keep track on lex usage in SPs for error handling
+  /* LISTEN / UNLISTEN (server push, SCteam): the channel, split at its dot; UNLISTEN * sets server_push_all */
+  LEX_CSTRING server_push_db, server_push_channel;
+  bool server_push_all;
 
   /* Bit fields, reset for every query */
   bool is_shutdown_wait_for_slaves:1;

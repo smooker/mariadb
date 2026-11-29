@@ -18,6 +18,7 @@
 #include "mariadb.h"
 #include "sql_priv.h"
 #include "sql_parse.h"        // sql_kill, *_precheck, *_prepare
+#include "server_push.h"     // LISTEN, UNLISTEN (SCteam)
 #include "lock.h"             // try_transactional_lock,
                               // check_transactional_lock,
                               // set_handler_table_locks,
@@ -5462,6 +5463,16 @@ mysql_execute_command(THD *thd, bool is_called_from_prepared_stmt)
                     lex->kill_signal);
     break;
   }
+  case SQLCOM_LISTEN:                            /* server push, SCteam */
+    if (server_push_listen_cmd(thd, lex))
+      goto error;
+    my_ok(thd);
+    break;
+  case SQLCOM_UNLISTEN:
+    if (server_push_unlisten_cmd(thd, lex))
+      goto error;
+    my_ok(thd);
+    break;
   case SQLCOM_SHUTDOWN:
 #ifndef EMBEDDED_LIBRARY
     DBUG_EXECUTE_IF("crash_shutdown", DBUG_SUICIDE(););

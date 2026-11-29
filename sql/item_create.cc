@@ -968,6 +968,20 @@ protected:
 };
 
 
+/* NOTIFY(channel, payload): server push, SCteam */
+class Create_func_notify : public Create_func_arg2
+{
+public:
+  Item *create_2_arg(THD *thd, Item *arg1, Item *arg2) override;
+
+  static Create_func_notify s_singleton;
+
+protected:
+  Create_func_notify() = default;
+  ~Create_func_notify() override = default;
+};
+
+
 class Create_func_greatest : public Create_native_func
 {
 public:
@@ -4165,6 +4179,16 @@ Create_func_from_unixtime::create_native(THD *thd, const LEX_CSTRING *name,
 
 
 
+Create_func_notify Create_func_notify::s_singleton;
+
+Item*
+Create_func_notify::create_2_arg(THD *thd, Item *arg1, Item *arg2)
+{
+  thd->lex->set_stmt_unsafe(LEX::BINLOG_STMT_UNSAFE_SYSTEM_FUNCTION);
+  thd->lex->uncacheable(UNCACHEABLE_SIDEEFFECT);
+  return new (thd->mem_root) Item_func_notify(thd, arg1, arg2);
+}
+
 Create_func_get_lock Create_func_get_lock::s_singleton;
 
 Item*
@@ -6493,6 +6517,7 @@ const Native_func_registry func_array[] =
   { { STRING_WITH_LEN("FROM_DAYS") }, BUILDER(Create_func_from_days)},
   { { STRING_WITH_LEN("FROM_UNIXTIME") }, BUILDER(Create_func_from_unixtime)},
   { { STRING_WITH_LEN("GET_LOCK") }, BUILDER(Create_func_get_lock)},
+  { { STRING_WITH_LEN("NOTIFY") }, BUILDER(Create_func_notify)},
   { { STRING_WITH_LEN("GREATEST") }, BUILDER(Create_func_greatest)},
   { { STRING_WITH_LEN("HEX") }, BUILDER(Create_func_hex)},
   { { STRING_WITH_LEN("IFNULL") }, BUILDER(Create_func_ifnull)},

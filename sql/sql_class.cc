@@ -27,6 +27,7 @@
 #include "mariadb.h"
 #include "sql_priv.h"
 #include "sql_class.h"
+#include "server_push.h"
 #include "sql_cache.h"                          // query_cache_abort
 #include "sql_base.h"                           // close_thread_tables
 #include "sql_time.h"                         // date_time_format_copy
@@ -1778,6 +1779,7 @@ void THD::cleanup(void)
   auto_inc_intervals_in_cur_stmt_for_binlog.empty();
 
   mysql_ull_cleanup(this);
+  server_push_session_end(this);                /* server push, SCteam */
   stmt_map.reset();
   /* All metadata locks must have been released by now. */
   DBUG_ASSERT(!mdl_context.has_locks());

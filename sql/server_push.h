@@ -36,4 +36,29 @@ enum server_push_kind
 bool server_push_write(THD *thd, server_push_kind kind, my_thread_id notifier,
                        const LEX_CSTRING &channel, const LEX_CSTRING &payload);
 
+/* The longest payload NOTIFY accepts, in bytes of the notifier's character_set_results. */
+#define SERVER_PUSH_MAX_PAYLOAD 1024
+
+struct LEX;
+class String;
+
+/**
+  LISTEN db.table | channel. A table channel needs the base table or view to exist and SELECT on it;
+  a free channel (no dot) is open to all. Refused for a client without MARIADB_CLIENT_SERVER_PUSH.
+  @retval false subscribed (an error is set otherwise)
+*/
+bool server_push_listen_cmd(THD *thd, LEX *lex);
+
+/** UNLISTEN db.table | channel | *. A channel not listened to is no error. */
+bool server_push_unlisten_cmd(THD *thd, LEX *lex);
+
+/** Unhook and free the session's subscriptions and queue; called at THD cleanup. */
+void server_push_session_end(THD *thd);
+
+/**
+  The registry key of a channel given as one string (NOTIFY's first argument, utf8mb4): split at the first
+  dot into db and table, each normalised as a table identifier (lower_case_table_names); no dot: as is.
+*/
+void server_push_channel_key(const char *channel, size_t length, String *key);
+
 #endif /* SQL_SERVER_PUSH_INCLUDED */
