@@ -5038,6 +5038,16 @@ int STDCALL mariadb_push_read(MYSQL *mysql)
   /* only between commands: a pending result (rows, or more result sets) is not ours to read (review C4) */
   if (mysql->status != MYSQL_STATUS_READY || (mysql->server_status & SERVER_MORE_RESULTS_EXIST))
     return 0;
+  {
+  /*
+    poll() saw bytes, not a whole packet: the read below may wait for the rest. Bound that wait to 10 s when the
+    connection has no read timeout of its own, so that a GUI thread cannot hang on a stalled packet (review I11).
+  */
+  MARIADB_PVIO *pvio= mysql->net.pvio;
+  int saved_ms= pvio->timeout[PVIO_READ_TIMEOUT];
+  my_bool bounded= saved_ms <= 0 || saved_ms > 10000;
+  if (bounded)
+    ma_pvio_set_timeout(pvio, PVIO_READ_TIMEOUT, 10);
   while (push_input_waiting(mysql))
   {
     ulong len= ma_net_read(&mysql->net);
@@ -5052,9 +5062,13 @@ int STDCALL mariadb_push_read(MYSQL *mysql)
     {
       /* anything else while idle breaks the protocol: the server sends only push packets then */
       my_set_error(mysql, CR_MALFORMED_PACKET, SQLSTATE_UNKNOWN, 0);
-      return -1;
+      count= -1;
+      break;
     }
     count++;
+  }
+  if (bounded && mysql->net.pvio)
+    ma_pvio_set_timeout(mysql->net.pvio, PVIO_READ_TIMEOUT, saved_ms > 0 ? saved_ms / 1000 : 0);
   }
   return count;
 }
