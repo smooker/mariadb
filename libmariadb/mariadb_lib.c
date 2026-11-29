@@ -5035,6 +5035,9 @@ int STDCALL mariadb_push_read(MYSQL *mysql)
     return -1;
   if (!(mysql->extension->mariadb_client_flag & (MARIADB_CLIENT_SERVER_PUSH >> 32)))
     return 0;
+  /* only between commands: a pending result (rows, or more result sets) is not ours to read (review C4) */
+  if (mysql->status != MYSQL_STATUS_READY || (mysql->server_status & SERVER_MORE_RESULTS_EXIST))
+    return 0;
   while (push_input_waiting(mysql))
   {
     ulong len= ma_net_read(&mysql->net);
