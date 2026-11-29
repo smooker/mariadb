@@ -117,6 +117,7 @@ static pool_timer_t pool_timer;
 
 static void queue_put(thread_group_t *thread_group, TP_connection_generic *connection);
 static void queue_put(thread_group_t *thread_group, native_event *ev, int cnt);
+static void tp_push_wake(THD *thd);
 static int  wake_thread(thread_group_t *thread_group,bool due_to_stall);
 static int  wake_or_create_thread(thread_group_t *thread_group, bool due_to_stall=false);
 static int  create_worker(thread_group_t *thread_group, bool due_to_stall);
@@ -494,12 +495,12 @@ static void queue_put(thread_group_t *thread_group, native_event *ev, int cnt)
   ulonglong now= threadpool_exact_stats?microsecond_interval_timer():pool_timer.current_microtime;
   for(int i=0; i < cnt; i++)
   {
-    /* server push (SCteam): an eventfd event carries the connection pointer with its lowest bit set */
-    uintptr_t u= (uintptr_t) native_event_get_userdata(&ev[i]);
-    TP_connection_generic *c = (TP_connection_generic *) (u & ~(uintptr_t) 1);
-    if (c->busy.exchange(true))
-      continue;   /* queued or running already; start_io() re-arms both descriptors, a ready one fires again */
-    c->push_event= (u & 1) != 0;
+    TP_connection_generic *c = (TP_connection_generic *)native_event_get_userdata(&ev[i]);
+    /* server push (SCteam): queued by a push wake-up already; start_io() re-arms the socket, a ready one fires again */
+    if (c->scheduled)
+      continue;
+    c->scheduled= true;
+    c->push_event= false;
     c->enqueue_time= now;
     thread_group->queues[c->priority].push_back(c);
   }
@@ -1486,14 +1487,6 @@ static int change_group(TP_connection_generic *c,
     io_poll_disassociate_fd(old_group->pollfd,c->fd);
     c->bound_to_poll_descriptor= false;
   }
-#ifndef _WIN32
-  if (c->push_bound)                    /* server push (SCteam) */
-  {
-    if (c->thd && server_push_eventfd(c->thd) >= 0)
-      io_poll_disassociate_fd(old_group->pollfd, server_push_eventfd(c->thd));
-    c->push_bound= false;
-  }
-#endif
   c->thread_group->connection_count--;
   mysql_mutex_unlock(&old_group->mutex);
 
@@ -1511,7 +1504,6 @@ static int change_group(TP_connection_generic *c,
 
 int TP_connection_generic::start_io()
 {
-  busy= false;                          /* server push (SCteam): idle from here on; see queue_put() */
   /*
     Usually, connection will stay in the same group for the entire
     connection's life. However, we do allow group_count to
@@ -1534,38 +1526,52 @@ int TP_connection_generic::start_io()
     }
   }
 
-#ifndef _WIN32
-  /* server push (SCteam): a listening session also waits on its eventfd, tagged by the lowest bit */
-  if (thd)
-  {
-    int pfd= server_push_eventfd(thd);
-    if (pfd >= 0)
-    {
-      void *tag= (void *) ((uintptr_t) this | 1);
-      int r;
-      if (push_bound)
-        r= io_poll_start_read(thread_group->pollfd, pfd, tag, OPTIONAL_IO_POLL_READ_PARAM);
-      else
-      {
-        push_bound= true;
-        r= io_poll_associate_fd(thread_group->pollfd, pfd, tag, OPTIONAL_IO_POLL_READ_PARAM);
-      }
-      if (r)
-        return -1;
-    }
-  }
-#endif
+  /*
+    server push (SCteam): idle from here on. `scheduled` (guarded by the group mutex) is what keeps a socket
+    event and a push wake-up from queueing this connection twice; the eventfd is never in the poll set
+    (review C2): a commit wakes an idle connection through tp_push_wake() under the group mutex.
+  */
+  mysql_mutex_lock(&thread_group->mutex);
+  scheduled= false;
+  mysql_mutex_unlock(&thread_group->mutex);
 
+  int ret;
   /*
     Bind to poll descriptor if not yet done.
   */
   if (!bound_to_poll_descriptor)
   {
     bound_to_poll_descriptor= true;
-    return io_poll_associate_fd(thread_group->pollfd, fd, this, OPTIONAL_IO_POLL_READ_PARAM);
+    ret= io_poll_associate_fd(thread_group->pollfd, fd, this, OPTIONAL_IO_POLL_READ_PARAM);
   }
+  else
+    ret= io_poll_start_read(thread_group->pollfd, fd, this, OPTIONAL_IO_POLL_READ_PARAM);
 
-  return io_poll_start_read(thread_group->pollfd, fd, this, OPTIONAL_IO_POLL_READ_PARAM);
+  /* pushes queued while this command ran, after its last drain: nobody else will wake us for them */
+  if (!ret && thd && server_push_pending(thd))
+    tp_push_wake(thd);
+  return ret;
+}
+
+/*
+  server push (SCteam): a commit queued a message for this pool connection. Queue the connection unless it is
+  queued or running already (then its final packet or its start_io() takes the message). Called with
+  LOCK_server_push held, so the connection cannot go away meanwhile (its session leaves the registry first).
+*/
+static void tp_push_wake(THD *thd)
+{
+  TP_connection_generic *c= (TP_connection_generic *) thd->event_scheduler.data;
+  if (!c)
+    return;
+  thread_group_t *group= c->thread_group;
+  mysql_mutex_lock(&group->mutex);
+  if (!c->scheduled && !group->shutdown)
+  {
+    c->scheduled= true;
+    c->push_event= true;
+    queue_put(group, c);
+  }
+  mysql_mutex_unlock(&group->mutex);
 }
 
 
@@ -1626,6 +1632,7 @@ TP_pool_generic::TP_pool_generic() = default;
 
 int TP_pool_generic::init()
 {
+  server_push_pool_wake= tp_push_wake;            /* server push (SCteam) */
   DBUG_ENTER("TP_pool_generic::TP_pool_generic");
   threadpool_max_size= MY_MAX(threadpool_size, 128);
   all_groups= (thread_group_t *)

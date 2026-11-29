@@ -46,6 +46,7 @@ public:
 };
 
 ulong server_push_queue_size= 1000;
+void (*server_push_pool_wake)(THD *thd)= nullptr;
 
 /* The registry: channel key -> listening sessions. LOCK_server_push guards it. */
 static std::mutex LOCK_server_push;
@@ -354,6 +355,9 @@ static void server_push_enqueue(Server_push_session *s, const std::shared_ptr<co
       s->queue.push_back(m);
   }
   if (write(s->efd, &one, sizeof(one)) < 0) { /* the counter is full: it is signalled already */ }
+  /* a pool connection is woken through the pool, never through its eventfd in a poll set (review C2) */
+  if (server_push_pool_wake && s->thd->event_scheduler.data)
+    server_push_pool_wake(s->thd);
 }
 
 void server_push_commit(THD *thd)
@@ -434,6 +438,15 @@ void server_push_drain(THD *thd)
     todo.swap(s->queue);
     s->overflowed= false;
   }
+  if (todo.empty())
+    return;
+  /*
+    A write to a client that is gone fails in net_real_write, which raises an error. Here that error belongs to
+    no statement (the diagnostics area may hold the last one's status, or the final packet being sent); net.error
+    already marks the connection as broken, so the error is swallowed.
+  */
+  Dummy_error_handler quiet;
+  thd->push_internal_handler(&quiet);
   for (const auto &m : todo)
   {
     LEX_CSTRING channel= { m->channel.data(), m->channel.size() };
@@ -441,6 +454,16 @@ void server_push_drain(THD *thd)
     if (server_push_write(thd, m->kind, m->notifier, channel, payload))
       break;
   }
+  thd->pop_internal_handler();
+}
+
+bool server_push_pending(THD *thd)
+{
+  Server_push_session *s= thd->server_push;
+  if (!s)
+    return false;
+  std::lock_guard<std::mutex> q(s->lock);
+  return !s->queue.empty();
 }
 
 int server_push_eventfd(THD *thd)

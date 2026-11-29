@@ -89,6 +89,15 @@ void server_push_rollback_to_savepoint(THD *thd, st_savepoint *sv);
 /** Write every queued message of this session as push packets; the session's own thread only. */
 void server_push_drain(THD *thd);
 
+/** Messages wait in this session's queue. */
+bool server_push_pending(THD *thd);
+
+/**
+  Set by the generic thread pool: wake an idle pool connection whose queue got a message. Called with
+  LOCK_server_push held, for a session still in the registry. NULL without the pool.
+*/
+extern void (*server_push_pool_wake)(THD *thd);
+
 /** The session's eventfd, signalled when its queue gets a message; -1 when it does not listen. */
 int server_push_eventfd(THD *thd);
 
