@@ -37,10 +37,13 @@ public:
   std::mutex lock;                               // guards queue
   std::vector<std::string> subs;                 // touched only by the session's own thread
   std::deque<Server_push_message> queue;
+  bool overflowed= false;                        // the queue holds one session overflow; drop until drained
 
   explicit Server_push_session(THD *t) :thd(t), efd(eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC)) {}
   ~Server_push_session() { if (efd >= 0) close(efd); }
 };
+
+ulong server_push_queue_size= 1000;
 
 /* The registry: channel key -> listening sessions. LOCK_server_push guards it. */
 static std::mutex LOCK_server_push;
@@ -340,7 +343,16 @@ void server_push_commit(THD *thd)
     {
       {
         std::lock_guard<std::mutex> q(s->lock);
-        s->queue.push_back(m);
+        if (s->overflowed)
+          continue;                              // covered by the overflow already queued
+        if (s->queue.size() >= server_push_queue_size)
+        {
+          s->queue.clear();
+          s->queue.push_back({ SERVER_PUSH_SESSION_OVERFLOW, 0, std::string(), std::string() });
+          s->overflowed= true;
+        }
+        else
+          s->queue.push_back(m);
       }
       if (write(s->efd, &one, sizeof(one)) < 0) { /* the counter is full: it is signalled already */ }
     }
@@ -356,6 +368,7 @@ void server_push_drain(THD *thd)
   {
     std::lock_guard<std::mutex> q(s->lock);
     todo.swap(s->queue);
+    s->overflowed= false;
   }
   uint64_t counter;
   if (read(s->efd, &counter, sizeof(counter)) < 0) { /* nothing signalled */ }

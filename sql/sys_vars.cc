@@ -35,6 +35,7 @@
 #include "sql_priv.h"
 #include "sql_class.h"                          // set_var.h: THD
 #include "sys_vars.inl"
+#include "server_push.h"
 #include "my_sys.h"
 
 #include "events.h"
@@ -4817,6 +4818,14 @@ static Sys_var_charptr Sys_ssl_library(
        "version_ssl_library", "Version of the used SSL library",
        READ_ONLY GLOBAL_VAR(ssl_library), CMD_LINE_HELP_ONLY,
        DEFAULT(SSL_LIBRARY));
+
+/* server push (SCteam) */
+static Sys_var_ulong Sys_server_push_queue_size(
+       "server_push_queue_size",
+       "The most push messages queued for one listening session; when a commit "
+       "would exceed it, the queue is replaced by one overflow message",
+       GLOBAL_VAR(server_push_queue_size), CMD_LINE(REQUIRED_ARG),
+       VALID_RANGE(1, 1024*1024), DEFAULT(1000), BLOCK_SIZE(1));
 
 static Sys_var_ulong Sys_net_wait_timeout(
        "wait_timeout",

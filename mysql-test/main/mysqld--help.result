@@ -1411,6 +1411,10 @@ The following specify which files/extra groups are read (specified before remain
  timestamp
  --server-id=#       Uniquely identifies the server instance in the community
  of replication partners
+ --server-push-queue-size=# 
+ The most push messages queued for one listening session;
+ when a commit would exceed it, the queue is replaced by
+ one overflow message
  --session-track-schema 
  Track changes to the default schema
  (Defaults to on; use --skip-session-track-schema to disable.)
@@ -2044,7 +2048,7 @@ performance-schema-max-socket-classes 10
 performance-schema-max-socket-instances -1
 performance-schema-max-sql-text-length 1024
 performance-schema-max-stage-classes 170
-performance-schema-max-statement-classes 227
+performance-schema-max-statement-classes 229
 performance-schema-max-statement-stack 10
 performance-schema-max-table-handles -1
 performance-schema-max-table-instances -1
@@ -2105,6 +2109,7 @@ secure-auth TRUE
 secure-file-priv (No default value)
 secure-timestamp NO
 server-id 1
+server-push-queue-size 1000
 session-track-schema TRUE
 session-track-state-change FALSE
 session-track-system-variables autocommit,character_set_client,character_set_connection,character_set_results,redirect_url,time_zone

@@ -36,6 +36,9 @@ enum server_push_kind
 bool server_push_write(THD *thd, server_push_kind kind, my_thread_id notifier,
                        const LEX_CSTRING &channel, const LEX_CSTRING &payload);
 
+/* server_push_queue_size: the most messages queued for one listening session (global, dynamic) */
+extern ulong server_push_queue_size;
+
 /* The longest payload NOTIFY accepts, in bytes of the notifier's character_set_results. */
 #define SERVER_PUSH_MAX_PAYLOAD 1024
 
