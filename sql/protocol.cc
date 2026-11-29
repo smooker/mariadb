@@ -25,6 +25,7 @@
 #include "sql_priv.h"
 #include "protocol.h"
 #include "sql_class.h"                          // THD
+#include "server_push.h"
 #include <stdarg.h>
 
 static const unsigned int PACKET_BUFFER_EXTRA_ALLOC= 1024;
@@ -659,6 +660,8 @@ bool Protocol::send_ok(uint server_status, uint statement_warn_count,
                        const char *message)
 {
   DBUG_ENTER("Protocol::send_ok");
+  if (!(server_status & SERVER_MORE_RESULTS_EXISTS))
+    server_push_drain(thd);                     /* server push, SCteam: before the final packet */
   const bool retval=
     net_send_ok(thd, server_status, statement_warn_count,
                 affected_rows, last_insert_id, message, false);
@@ -675,6 +678,8 @@ bool Protocol::send_ok(uint server_status, uint statement_warn_count,
 bool Protocol::send_eof(uint server_status, uint statement_warn_count)
 {
   DBUG_ENTER("Protocol::send_eof");
+  if (!(server_status & SERVER_MORE_RESULTS_EXISTS))
+    server_push_drain(thd);                     /* server push, SCteam: before the final packet */
   bool retval= net_send_eof(thd, server_status, statement_warn_count);
   DBUG_RETURN(retval);
 }
@@ -690,6 +695,7 @@ bool Protocol::send_error(uint sql_errno, const char *err_msg,
                           const char *sql_state)
 {
   DBUG_ENTER("Protocol::send_error");
+  server_push_drain(thd);                       /* server push, SCteam: before the final packet */
   const bool retval= net_send_error_packet(thd, sql_errno, err_msg, sql_state);
   DBUG_RETURN(retval);
 }

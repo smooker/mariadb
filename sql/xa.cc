@@ -20,6 +20,7 @@
 #include "sql_class.h"
 #include "transaction.h"
 #include "my_cpu.h"
+#include "server_push.h"
 #include <pfs_transaction_provider.h>
 #include <mysql/psi/mysql_transaction.h>
 
@@ -417,6 +418,7 @@ bool xa_trans_force_rollback(THD *thd)
   thd->variables.option_bits&=
     ~(OPTION_BEGIN | OPTION_BINLOG_THIS_TRX | OPTION_GTID_BEGIN);
   thd->transaction->all.reset();
+  server_push_rollback(thd);                                            /* server push, SCteam */
   thd->server_status&=
     ~(SERVER_STATUS_IN_TRANS | SERVER_STATUS_IN_TRANS_READONLY);
   DBUG_PRINT("info", ("clearing SERVER_STATUS_IN_TRANS"));
@@ -772,6 +774,7 @@ bool trans_xa_commit(THD *thd)
   thd->server_status&=
     ~(SERVER_STATUS_IN_TRANS | SERVER_STATUS_IN_TRANS_READONLY);
   DBUG_PRINT("info", ("clearing SERVER_STATUS_IN_TRANS"));
+  if (res) server_push_rollback(thd); else server_push_commit(thd);     /* server push, SCteam */
   xid_cache_delete(thd, &xid_state);
 
   trans_track_end_trx(thd);

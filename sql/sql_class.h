@@ -3571,6 +3571,8 @@ public:
   HASH ull_hash;
   /* server push (SCteam): this session's subscriptions and queue; created at its first LISTEN */
   class Server_push_session *server_push= nullptr;
+  /* server push (SCteam): the NOTIFYs of the open transaction; created at its first NOTIFY */
+  class Server_push_tx *server_push_tx= nullptr;
   /* Hash of used sequences (for PREVIOUS value) */
   HASH sequences;
 #ifdef DBUG_ASSERT_EXISTS

@@ -61,4 +61,22 @@ void server_push_session_end(THD *thd);
 */
 void server_push_channel_key(const char *channel, size_t length, String *key);
 
+/* The most entries one transaction keeps per channel; one more turns them into one channel overflow. */
+#define SERVER_PUSH_TX_CAP 100
+
+struct st_savepoint;
+
+/** NOTIFY: record (channel, payload), both utf8mb4, on the session's open transaction. */
+bool server_push_record(THD *thd, const char *channel, size_t channel_length,
+                        const char *payload, size_t payload_length);
+/** The transaction committed: hand its records to the listeners' queues (listeners resolved now). */
+void server_push_commit(THD *thd);
+/** The transaction rolled back: drop its records. */
+void server_push_rollback(THD *thd);
+/** SAVEPOINT sv was set / the transaction rolled back to sv. */
+void server_push_savepoint(THD *thd, st_savepoint *sv);
+void server_push_rollback_to_savepoint(THD *thd, st_savepoint *sv);
+/** Write every queued message of this session as push packets; the session's own thread only. */
+void server_push_drain(THD *thd);
+
 #endif /* SQL_SERVER_PUSH_INCLUDED */

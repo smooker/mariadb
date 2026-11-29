@@ -212,8 +212,163 @@ bool server_push_unlisten_cmd(THD *thd, LEX *lex)
   DBUG_RETURN(false);
 }
 
+/* --- the open transaction's records ------------------------------------------------------------------------ */
+
+/*
+  The records of one transaction, in order. At most SERVER_PUSH_TX_CAP + 1 entries are kept per channel: one
+  more than the cap is enough to know that the channel overflows, and a savepoint's mark (an index into the
+  log) stays exact, because what is not kept comes after the last kept entry of its channel.
+*/
+class Server_push_tx
+{
+public:
+  struct Entry { std::string key, payload; };
+  std::vector<Entry> log;
+  std::unordered_map<std::string, uint> kept;            // entries in log per key
+  std::vector<std::pair<SAVEPOINT *, size_t>> marks;
+
+  void truncate(size_t n)
+  {
+    if (n >= log.size())
+      return;
+    log.resize(n);
+    kept.clear();
+    for (const Entry &e : log)
+      kept[e.key]++;
+  }
+};
+
+bool server_push_record(THD *thd, const char *channel, size_t channel_length,
+                        const char *payload, size_t payload_length)
+{
+  if (!thd->server_push_tx)
+  {
+    thd->server_push_tx= new (std::nothrow) Server_push_tx;
+    if (!thd->server_push_tx)
+      return true;
+  }
+  Server_push_tx *tx= thd->server_push_tx;
+  StringBuffer<NAME_LEN * 2 + 2> key;
+  server_push_channel_key(channel, channel_length, &key);
+  std::string k(key.ptr(), key.length());
+  uint &n= tx->kept[k];
+  if (n > SERVER_PUSH_TX_CAP)
+    return false;                                        // overflowing already
+  tx->log.push_back({ k, std::string(payload, payload_length) });
+  n++;
+  return false;
+}
+
+void server_push_rollback(THD *thd)
+{
+  delete thd->server_push_tx;
+  thd->server_push_tx= nullptr;
+}
+
+void server_push_savepoint(THD *thd, SAVEPOINT *sv)
+{
+  Server_push_tx *tx= thd->server_push_tx;
+  if (!tx)
+  {
+    if (!(tx= thd->server_push_tx= new (std::nothrow) Server_push_tx))
+      return;
+  }
+  tx->marks.push_back({ sv, tx->log.size() });
+}
+
+void server_push_rollback_to_savepoint(THD *thd, SAVEPOINT *sv)
+{
+  Server_push_tx *tx= thd->server_push_tx;
+  if (!tx)
+    return;
+  for (size_t i= tx->marks.size(); i-- > 0; )
+  {
+    if (tx->marks[i].first == sv)
+    {
+      tx->truncate(tx->marks[i].second);
+      tx->marks.resize(i + 1);                           // sv itself stays: ROLLBACK TO keeps the savepoint
+      return;
+    }
+  }
+}
+
+void server_push_commit(THD *thd)
+{
+  Server_push_tx *tx= thd->server_push_tx;
+  if (!tx)
+    return;
+  thd->server_push_tx= nullptr;
+  if (tx->log.empty())
+  {
+    delete tx;
+    return;
+  }
+
+  /* What the transaction sends: per channel either its distinct payloads in order, or one overflow. */
+  std::vector<Server_push_message> out;
+  std::unordered_map<std::string, bool> overflow_sent;
+  std::vector<std::pair<std::string, std::string>> seen;
+  for (const Server_push_tx::Entry &e : tx->log)
+  {
+    if (tx->kept[e.key] > SERVER_PUSH_TX_CAP)
+    {
+      if (!overflow_sent[e.key])
+      {
+        overflow_sent[e.key]= true;
+        out.push_back({ SERVER_PUSH_CHANNEL_OVERFLOW, thd->thread_id, e.key, std::string() });
+      }
+      continue;
+    }
+    auto pair= std::make_pair(e.key, e.payload);
+    if (std::find(seen.begin(), seen.end(), pair) != seen.end())
+      continue;
+    seen.push_back(pair);
+    out.push_back({ SERVER_PUSH_NOTIFY, thd->thread_id, e.key, e.payload });
+  }
+  delete tx;
+
+  static const uint64_t one= 1;
+  std::lock_guard<std::mutex> g(LOCK_server_push);
+  for (Server_push_message &m : out)
+  {
+    auto it= server_push_registry.find(m.channel);
+    if (it == server_push_registry.end())
+      continue;
+    for (Server_push_session *s : it->second)
+    {
+      {
+        std::lock_guard<std::mutex> q(s->lock);
+        s->queue.push_back(m);
+      }
+      if (write(s->efd, &one, sizeof(one)) < 0) { /* the counter is full: it is signalled already */ }
+    }
+  }
+}
+
+void server_push_drain(THD *thd)
+{
+  Server_push_session *s= thd->server_push;
+  if (!s)
+    return;
+  std::deque<Server_push_message> todo;
+  {
+    std::lock_guard<std::mutex> q(s->lock);
+    todo.swap(s->queue);
+  }
+  uint64_t counter;
+  if (read(s->efd, &counter, sizeof(counter)) < 0) { /* nothing signalled */ }
+  for (const Server_push_message &m : todo)
+  {
+    LEX_CSTRING channel= { m.channel.data(), m.channel.size() };
+    LEX_CSTRING payload= { m.payload.data(), m.payload.size() };
+    if (server_push_write(thd, m.kind, m.notifier, channel, payload))
+      break;
+  }
+}
+
 void server_push_session_end(THD *thd)
 {
+  server_push_rollback(thd);
   Server_push_session *s= thd->server_push;
   if (!s)
     return;
@@ -251,6 +406,19 @@ longlong Item_func_notify::val_int()
   if (length > SERVER_PUSH_MAX_PAYLOAD)
   {
     my_error(ER_SERVER_PUSH_PAYLOAD_TOO_LONG, MYF(0), (uint) SERVER_PUSH_MAX_PAYLOAD);
+    null_value= true;
+    return 0;
+  }
+
+  /* Recorded in utf8mb4, the registry's and the queues' character set. */
+  StringBuffer<NAME_LEN * 2 + 2> ch;
+  StringBuffer<SERVER_PUSH_MAX_PAYLOAD + 16> pl;
+  uint errors;
+  if (ch.copy(channel->ptr(), channel->length(), channel->charset(), &my_charset_utf8mb4_general_ci, &errors) ||
+      pl.copy(payload->ptr(), payload->length(), payload->charset(), &my_charset_utf8mb4_general_ci, &errors) ||
+      server_push_record(thd, ch.ptr(), ch.length(), pl.ptr(), pl.length()))
+  {
+    my_error(ER_OUT_OF_RESOURCES, MYF(0));
     null_value= true;
     return 0;
   }

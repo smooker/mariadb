@@ -17,6 +17,7 @@
 #include "mariadb.h"
 #include "sql_priv.h"
 #include "transaction.h"
+#include "server_push.h"
 #include "debug_sync.h"         // DEBUG_SYNC
 #include "sql_acl.h"
 #include "semisync_master.h"
@@ -122,6 +123,7 @@ bool trans_begin(THD *thd, uint flags)
       ~(SERVER_STATUS_IN_TRANS | SERVER_STATUS_IN_TRANS_READONLY);
     DBUG_PRINT("info", ("clearing SERVER_STATUS_IN_TRANS"));
     res= MY_TEST(ha_commit_trans(thd, TRUE));
+    if (res) server_push_rollback(thd); else server_push_commit(thd);   /* server push, SCteam */
     if (was_in_trans)
       trans_reset_one_shot_chistics(thd);
 #ifdef WITH_WSREP
@@ -294,6 +296,7 @@ bool trans_commit(THD *thd)
   trans_track_end_trx(thd);
 
   THD_STAGE_INFO(thd, org_stage);
+  if (res) server_push_rollback(thd); else server_push_commit(thd);     /* server push, SCteam */
   DBUG_RETURN(MY_TEST(res));
 }
 
@@ -357,6 +360,7 @@ bool trans_commit_implicit(THD *thd)
 
   trans_track_end_trx(thd);
 
+  if (res) server_push_rollback(thd); else server_push_commit(thd);     /* server push, SCteam */
   DBUG_RETURN(res);
 }
 
@@ -401,6 +405,7 @@ bool trans_rollback(THD *thd)
   trans_track_end_trx(thd);
 
   THD_STAGE_INFO(thd, org_stage);
+  server_push_rollback(thd);                                            /* server push, SCteam */
   DBUG_RETURN(MY_TEST(res));
 }
 
@@ -456,6 +461,7 @@ bool trans_rollback_implicit(THD *thd)
   trans_track_end_trx(thd);
 
   THD_STAGE_INFO(thd, org_stage);
+  server_push_rollback(thd);                                            /* server push, SCteam */
   DBUG_RETURN(MY_TEST(res));
 }
 
@@ -530,6 +536,11 @@ bool trans_commit_stmt(THD *thd)
   DBUG_ASSERT(thd->in_active_multi_stmt_transaction() ||
               thd->m_transaction_psi == NULL);
 
+  if (!thd->in_multi_stmt_transaction_mode())                          /* server push, SCteam */
+  {
+    if (res) server_push_rollback(thd); else server_push_commit(thd);
+  }
+
   thd->transaction->stmt.reset();
 
   DBUG_RETURN(MY_TEST(res));
@@ -578,6 +589,9 @@ bool trans_rollback_stmt(THD *thd)
   /* In autocommit=1 mode the transaction should be marked as complete in P_S */
   DBUG_ASSERT(thd->in_active_multi_stmt_transaction() ||
               thd->m_transaction_psi == NULL);
+
+  if (!thd->in_multi_stmt_transaction_mode())                          /* server push, SCteam */
+    server_push_rollback(thd);
 
   thd->transaction->stmt.reset();
 
@@ -702,6 +716,7 @@ bool trans_savepoint(THD *thd, LEX_CSTRING name)
     locks acquired during LOCK TABLES.
   */
   newsv->mdl_savepoint= thd->mdl_context.mdl_savepoint();
+  server_push_savepoint(thd, newsv);                                    /* server push, SCteam */
 
   DBUG_RETURN(FALSE);
 }
@@ -763,6 +778,8 @@ bool trans_rollback_to_savepoint(THD *thd, LEX_CSTRING name)
                  ER_THD(thd, ER_WARNING_NOT_COMPLETE_ROLLBACK));
 
   thd->transaction->savepoints= sv;
+  if (!res)
+    server_push_rollback_to_savepoint(thd, sv);                         /* server push, SCteam */
 
   if (res)
     /* An error occurred during rollback; we cannot release any MDL */;
