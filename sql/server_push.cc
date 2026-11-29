@@ -19,6 +19,8 @@
 #include <mutex>
 #include <string>
 #include <unordered_map>
+#include <unordered_set>
+#include <memory>
 #include <vector>
 
 struct Server_push_message
@@ -35,8 +37,8 @@ public:
   THD *thd;
   int efd;
   std::mutex lock;                               // guards queue
-  std::vector<std::string> subs;                 // touched only by the session's own thread
-  std::deque<Server_push_message> queue;
+  std::unordered_set<std::string> subs;          // touched only by the session's own thread
+  std::deque<std::shared_ptr<const Server_push_message>> queue;
   bool overflowed= false;                        // the queue holds one session overflow; drop until drained
 
   explicit Server_push_session(THD *t) :thd(t), efd(eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC)) {}
@@ -194,13 +196,18 @@ bool server_push_listen_cmd(THD *thd, LEX *lex)
   }
   Server_push_session *s= thd->server_push;
   std::string k(key.ptr(), key.length());
-  if (std::find(s->subs.begin(), s->subs.end(), k) != s->subs.end())
+  if (s->subs.count(k))
     DBUG_RETURN(false);                          // listening already
+  if (s->subs.size() >= SERVER_PUSH_MAX_LISTENS)  // review C3: bounded per session
+  {
+    my_error(ER_SERVER_PUSH_TOO_MANY_LISTENS, MYF(0), (uint) SERVER_PUSH_MAX_LISTENS);
+    DBUG_RETURN(true);
+  }
   {
     std::lock_guard<std::mutex> g(LOCK_server_push);
     server_push_registry[k].push_back(s);
   }
-  s->subs.push_back(k);
+  s->subs.insert(k);
   DBUG_RETURN(false);
 }
 
@@ -225,7 +232,7 @@ bool server_push_unlisten_cmd(THD *thd, LEX *lex)
     key.copy(lex->server_push_channel.str, lex->server_push_channel.length, &my_charset_bin);
   std::string k(key.ptr(), key.length());
   registry_remove(s, k);
-  s->subs.erase(std::remove(s->subs.begin(), s->subs.end(), k), s->subs.end());
+  s->subs.erase(k);
   DBUG_RETURN(false);
 }
 
@@ -235,23 +242,33 @@ bool server_push_unlisten_cmd(THD *thd, LEX *lex)
   The records of one transaction, in order. At most SERVER_PUSH_TX_CAP + 1 entries are kept per channel: one
   more than the cap is enough to know that the channel overflows, and a savepoint's mark (an index into the
   log) stays exact, because what is not kept comes after the last kept entry of its channel.
+  The whole log is bounded too (review C3): past SERVER_PUSH_TX_MAX_ENTRIES entries or SERVER_PUSH_TX_MAX_BYTES
+  bytes nothing more is kept and the commit sends one session overflow to every listener instead.
 */
 class Server_push_tx
 {
 public:
   struct Entry { std::string key, payload; };
+  struct Mark { SAVEPOINT *sv; size_t size; bool overflow_all; };
   std::vector<Entry> log;
   std::unordered_map<std::string, uint> kept;            // entries in log per key
-  std::vector<std::pair<SAVEPOINT *, size_t>> marks;
+  size_t bytes= 0;
+  bool overflow_all= false;
+  std::vector<Mark> marks;
 
-  void truncate(size_t n)
+  void truncate(size_t n, bool overflow)
   {
+    overflow_all= overflow;
     if (n >= log.size())
       return;
     log.resize(n);
     kept.clear();
+    bytes= 0;
     for (const Entry &e : log)
+    {
       kept[e.key]++;
+      bytes+= e.key.size() + e.payload.size();
+    }
   }
 };
 
@@ -265,13 +282,22 @@ bool server_push_record(THD *thd, const char *channel, size_t channel_length,
       return true;
   }
   Server_push_tx *tx= thd->server_push_tx;
+  if (tx->overflow_all)
+    return false;
   StringBuffer<NAME_LEN * 2 + 2> key;
   server_push_channel_key(channel, channel_length, &key);
   std::string k(key.ptr(), key.length());
   uint &n= tx->kept[k];
   if (n > SERVER_PUSH_TX_CAP)
-    return false;                                        // overflowing already
+    return false;                                        // this channel overflows already
+  if (tx->log.size() >= SERVER_PUSH_TX_MAX_ENTRIES ||
+      tx->bytes + k.size() + payload_length > SERVER_PUSH_TX_MAX_BYTES)
+  {
+    tx->overflow_all= true;                              // review C3: nothing more is kept
+    return false;
+  }
   tx->log.push_back({ k, std::string(payload, payload_length) });
+  tx->bytes+= k.size() + payload_length;
   n++;
   return false;
 }
@@ -290,7 +316,7 @@ void server_push_savepoint(THD *thd, SAVEPOINT *sv)
     if (!(tx= thd->server_push_tx= new (std::nothrow) Server_push_tx))
       return;
   }
-  tx->marks.push_back({ sv, tx->log.size() });
+  tx->marks.push_back({ sv, tx->log.size(), tx->overflow_all });
 }
 
 void server_push_rollback_to_savepoint(THD *thd, SAVEPOINT *sv)
@@ -300,13 +326,34 @@ void server_push_rollback_to_savepoint(THD *thd, SAVEPOINT *sv)
     return;
   for (size_t i= tx->marks.size(); i-- > 0; )
   {
-    if (tx->marks[i].first == sv)
+    if (tx->marks[i].sv == sv)
     {
-      tx->truncate(tx->marks[i].second);
+      tx->truncate(tx->marks[i].size, tx->marks[i].overflow_all);
       tx->marks.resize(i + 1);                           // sv itself stays: ROLLBACK TO keeps the savepoint
       return;
     }
   }
+}
+
+/* Append m to s's queue (bounded by server_push_queue_size); LOCK_server_push is held. */
+static void server_push_enqueue(Server_push_session *s, const std::shared_ptr<const Server_push_message> &m)
+{
+  static const uint64_t one= 1;
+  {
+    std::lock_guard<std::mutex> q(s->lock);
+    if (s->overflowed)
+      return;                                    // covered by the overflow already queued
+    if (s->queue.size() >= server_push_queue_size)
+    {
+      s->queue.clear();
+      s->queue.push_back(std::make_shared<const Server_push_message>(
+        Server_push_message{ SERVER_PUSH_SESSION_OVERFLOW, 0, std::string(), std::string() }));
+      s->overflowed= true;
+    }
+    else
+      s->queue.push_back(m);
+  }
+  if (write(s->efd, &one, sizeof(one)) < 0) { /* the counter is full: it is signalled already */ }
 }
 
 void server_push_commit(THD *thd)
@@ -315,59 +362,61 @@ void server_push_commit(THD *thd)
   if (!tx)
     return;
   thd->server_push_tx= nullptr;
-  if (tx->log.empty())
+  if (tx->log.empty() && !tx->overflow_all)
   {
     delete tx;
     return;
   }
 
-  /* What the transaction sends: per channel either its distinct payloads in order, or one overflow. */
-  std::vector<Server_push_message> out;
-  std::unordered_map<std::string, bool> overflow_sent;
-  std::vector<std::pair<std::string, std::string>> seen;
-  for (const Server_push_tx::Entry &e : tx->log)
+  /*
+    What the transaction sends: per channel either its distinct payloads in order, or one channel overflow;
+    or, past the transaction's bound, one session overflow to every listener. Built before the lock, as shared
+    immutable messages: the lock only appends pointers (review I6).
+  */
+  std::vector<std::shared_ptr<const Server_push_message>> out;
+  const bool overflow_all= tx->overflow_all;
+  if (!overflow_all)
   {
-    if (tx->kept[e.key] > SERVER_PUSH_TX_CAP)
+    std::unordered_set<std::string> overflow_sent, seen;  // review C3: hashed, not a linear search
+    for (const Server_push_tx::Entry &e : tx->log)
     {
-      if (!overflow_sent[e.key])
+      if (tx->kept[e.key] > SERVER_PUSH_TX_CAP)
       {
-        overflow_sent[e.key]= true;
-        out.push_back({ SERVER_PUSH_CHANNEL_OVERFLOW, thd->thread_id, e.key, std::string() });
+        if (overflow_sent.insert(e.key).second)
+          out.push_back(std::make_shared<const Server_push_message>(
+            Server_push_message{ SERVER_PUSH_CHANNEL_OVERFLOW, thd->thread_id, e.key, std::string() }));
+        continue;
       }
-      continue;
+      std::string pair= e.key;
+      pair.push_back('\0');
+      pair.append(e.payload);
+      if (!seen.insert(pair).second)
+        continue;
+      out.push_back(std::make_shared<const Server_push_message>(
+        Server_push_message{ SERVER_PUSH_NOTIFY, thd->thread_id, e.key, e.payload }));
     }
-    auto pair= std::make_pair(e.key, e.payload);
-    if (std::find(seen.begin(), seen.end(), pair) != seen.end())
-      continue;
-    seen.push_back(pair);
-    out.push_back({ SERVER_PUSH_NOTIFY, thd->thread_id, e.key, e.payload });
   }
   delete tx;
 
-  static const uint64_t one= 1;
   std::lock_guard<std::mutex> g(LOCK_server_push);
-  for (Server_push_message &m : out)
+  if (overflow_all)
   {
-    auto it= server_push_registry.find(m.channel);
+    auto m= std::make_shared<const Server_push_message>(
+      Server_push_message{ SERVER_PUSH_SESSION_OVERFLOW, thd->thread_id, std::string(), std::string() });
+    std::unordered_set<Server_push_session *> done;
+    for (auto &entry : server_push_registry)
+      for (Server_push_session *s : entry.second)
+        if (done.insert(s).second)
+          server_push_enqueue(s, m);
+    return;
+  }
+  for (const auto &m : out)
+  {
+    auto it= server_push_registry.find(m->channel);
     if (it == server_push_registry.end())
       continue;
     for (Server_push_session *s : it->second)
-    {
-      {
-        std::lock_guard<std::mutex> q(s->lock);
-        if (s->overflowed)
-          continue;                              // covered by the overflow already queued
-        if (s->queue.size() >= server_push_queue_size)
-        {
-          s->queue.clear();
-          s->queue.push_back({ SERVER_PUSH_SESSION_OVERFLOW, 0, std::string(), std::string() });
-          s->overflowed= true;
-        }
-        else
-          s->queue.push_back(m);
-      }
-      if (write(s->efd, &one, sizeof(one)) < 0) { /* the counter is full: it is signalled already */ }
-    }
+      server_push_enqueue(s, m);
   }
 }
 
@@ -376,19 +425,20 @@ void server_push_drain(THD *thd)
   Server_push_session *s= thd->server_push;
   if (!s)
     return;
-  std::deque<Server_push_message> todo;
+  /* The counter first, then the queue: a message queued in between is signalled again (review I1). */
+  uint64_t counter;
+  if (read(s->efd, &counter, sizeof(counter)) < 0) { /* nothing signalled */ }
+  std::deque<std::shared_ptr<const Server_push_message>> todo;
   {
     std::lock_guard<std::mutex> q(s->lock);
     todo.swap(s->queue);
     s->overflowed= false;
   }
-  uint64_t counter;
-  if (read(s->efd, &counter, sizeof(counter)) < 0) { /* nothing signalled */ }
-  for (const Server_push_message &m : todo)
+  for (const auto &m : todo)
   {
-    LEX_CSTRING channel= { m.channel.data(), m.channel.size() };
-    LEX_CSTRING payload= { m.payload.data(), m.payload.size() };
-    if (server_push_write(thd, m.kind, m.notifier, channel, payload))
+    LEX_CSTRING channel= { m->channel.data(), m->channel.size() };
+    LEX_CSTRING payload= { m->payload.data(), m->payload.size() };
+    if (server_push_write(thd, m->kind, m->notifier, channel, payload))
       break;
   }
 }
@@ -463,6 +513,12 @@ longlong Item_func_notify::val_int()
   String *payload= args[1]->val_str(&value_payload);
   if ((null_value= (!channel || !payload)))
     return 0;
+  if (channel->numchars() > SERVER_PUSH_MAX_CHANNEL_CHARS)            // review C3
+  {
+    my_error(ER_TOO_LONG_IDENT, MYF(0), channel->c_ptr_safe());
+    null_value= true;
+    return 0;
+  }
 
   /* The limit is on what the notifier would receive: its payload in its character_set_results. */
   CHARSET_INFO *to= thd->variables.character_set_results;

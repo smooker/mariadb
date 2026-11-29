@@ -66,6 +66,13 @@ void server_push_channel_key(const char *channel, size_t length, String *key);
 
 /* The most entries one transaction keeps per channel; one more turns them into one channel overflow. */
 #define SERVER_PUSH_TX_CAP 100
+/* The whole transaction (review C3): past these, one session overflow to every listener instead of the log. */
+#define SERVER_PUSH_TX_MAX_ENTRIES 10000
+#define SERVER_PUSH_TX_MAX_BYTES (4UL * 1024 * 1024)
+/* The most channels one session may listen on (review C3). */
+#define SERVER_PUSH_MAX_LISTENS 1000
+/* The longest channel name, in characters: a qualified identifier. */
+#define SERVER_PUSH_MAX_CHANNEL_CHARS (NAME_CHAR_LEN * 2 + 1)
 
 struct st_savepoint;
 

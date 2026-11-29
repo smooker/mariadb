@@ -12398,3 +12398,5 @@ ER_SERVER_PUSH_NO_TABLE
         eng "Cannot LISTEN on %sQ.%sQ: no such table"
 ER_SERVER_PUSH_BAD_CHANNEL
         eng "Bad channel name %sQ: a free channel has no dot, a table channel is db.table"
+ER_SERVER_PUSH_TOO_MANY_LISTENS
+        eng "A session may listen on at most %u channels"
