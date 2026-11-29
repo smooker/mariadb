@@ -441,6 +441,13 @@ void server_push_drain(THD *thd)
   Server_push_session *s= thd->server_push;
   if (!s)
     return;
+  /*
+    Only toward the client that negotiated server push: Protocol_local (the SQL service of a plugin) runs on
+    this THD with the local client's capabilities swapped in; its packets are not ours, the queue waits for the
+    real final packet (review I8).
+  */
+  if (!(thd->client_capabilities & MARIADB_CLIENT_SERVER_PUSH))
+    return;
   /* The counter first, then the queue: a message queued in between is signalled again (review I1). */
   uint64_t counter;
   if (read(s->efd, &counter, sizeof(counter)) < 0) { /* nothing signalled */ }
@@ -493,6 +500,8 @@ uint server_push_wait_command(THD *thd, uint timeout_sec)
   for (;;)
   {
     if (vio_pending(vio) > 0)                            // a command is buffered already
+      break;
+    if (thd->net.compress && thd->net.remain_in_buf)     // or already decompressed in net (review I7)
       break;
     ulonglong now= my_interval_timer();
     if (now >= deadline)
